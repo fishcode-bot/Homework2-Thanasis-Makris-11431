@@ -7,6 +7,9 @@ LDLIBS  = -lmatio -lhdf5 -lopenblas -lm
 
 readdata: readdata.c knnio.c knnio.h
 	$(CC) $(CFLAGS) -o $@ readdata.c knnio.c $(LDLIBS)
+knn: knn_mpi.c knnio.c knnio.h
+	$(CC) $(CFLAGS) -o $@ knn_mpi.c knnio.c $(LDLIBS)
+
 
 clean:
 	rm -f readdata
