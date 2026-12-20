@@ -337,7 +337,7 @@ double t_tot = MPI_Wtime() - t0;
 
 if (r == 0) {
     printf("sym p=%d  ring=%.4f  total(with merge)=%.4f s\n", p, t_ring, t_tot);
-    bad += check("symmetric", n, k, gidx, gdist, idx0, d0);   // ΔΕΝ χρειάζεται Gatherv
+    bad += check("symmetric", n, k, gidx, gdist, idx0, d0);  
 }
 {
     double tc, tw;

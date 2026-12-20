@@ -226,7 +226,7 @@ void knn_update_sym2(const double *Q, int m, int64_t qbase,
                     G[(int64_t)i * cb + j] = dis < 0.0 ? 0.0 : dis;
                 }
 
-            for (int i = 0; i < mb; i++) {                       // λίστες του Q
+            for (int i = 0; i < mb; i++) {                       
                 int    *ri = qidx  + (i0 + i) * k;
                 double *rd = qdist + (i0 + i) * k;
                 for (int j = 0; j < cb; j++) {
@@ -234,7 +234,7 @@ void knn_update_sym2(const double *Q, int m, int64_t qbase,
                     knn_insert(ri, rd, k, G[(int64_t)i * cb + j], (int)(cbase + j0 + j));
                 }
             }
-            if (!same_block) {                                   // λίστες του C
+            if (!same_block) {
                 for (int j = 0; j < cb; j++) {
                     int    *rj = cidx  + (j0 + j) * k;
                     double *rd = cdist + (j0 + j) * k;
