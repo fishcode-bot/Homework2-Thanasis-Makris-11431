@@ -7,10 +7,5 @@ LDLIBS  = -lmatio -lhdf5 -lopenblas -lm
 
 readdata: readdata.c knnio.c knnio.h
 	$(CC) $(CFLAGS) -o $@ readdata.c knnio.c $(LDLIBS)
-knn: knn_mpi.c knnio.c knnio.h
-	$(CC) $(CFLAGS) -o $@ knn_mpi.c knnio.c $(LDLIBS)
-
-
-clean:
-	rm -f readdata
-.PHONY: clean
+knn: ../src/knn_mpi.c ../src/knn_kernel.c knnio.c knnio.h
+	$(CC) $(CFLAGS) -DHAVE_MATIO -I. -I../src -o $@ ../src/knn_mpi.c ../src/knn_kernel.c knnio.c $(LDLIBS)

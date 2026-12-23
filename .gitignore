@@ -2,3 +2,9 @@ starter/readdata
 *.o
 *.out
 *.mat
+knn
+knn_mpi
+knn_serial
+starter/knn
+starter/readdata
+*.out
