@@ -146,35 +146,41 @@ static void merge_lists(void *in, void *inout, int *len, MPI_Datatype *dt)
 }
 
 
-static void reduce_lists(int64_t n, int k, int r, int *gidx, double *gdist)
+static void reduce_lists_owner(int p, int r, int k,
+                               const int64_t *cnt, const int64_t *start,
+                               const int *gidx, const double *gdist,
+                               int *idx, double *dist2)
 {
     g_k = k;
-    MPI_Datatype listtype;
-    MPI_Type_contiguous(2 * k, MPI_DOUBLE, &listtype);
-    MPI_Type_commit(&listtype);
+    MPI_Datatype lt;
+    MPI_Type_contiguous(2 * k, MPI_DOUBLE, &lt);
+    MPI_Type_commit(&lt);
     MPI_Op op;
-    MPI_Op_create(merge_lists, 1, &op);         
+    MPI_Op_create(merge_lists, 1, &op);
 
-    const int CH = 4096;                        
+    const int CH = 4096;
     double *sb = malloc((size_t)CH * 2 * k * sizeof(double));
-    double *rb = (r == 0) ? malloc((size_t)CH * 2 * k * sizeof(double)) : NULL;
+    double *rb = malloc((size_t)CH * 2 * k * sizeof(double));
 
-    for (int64_t c0 = 0; c0 < n; c0 += CH) {
-        int len = (int)((n - c0 < CH) ? (n - c0) : CH);
-        for (int64_t q = 0; q < (int64_t)len * k; q++) {       
-            sb[2 * q]     = gdist[c0 * k + q];
-            sb[2 * q + 1] = (double)gidx[c0 * k + q];
-        }
-        MPI_Reduce(sb, rb, len, listtype, op, 0, MPI_COMM_WORLD);
-        if (r == 0)
-            for (int64_t q = 0; q < (int64_t)len * k; q++) {   
-                gdist[c0 * k + q] = rb[2 * q];
-                gidx[c0 * k + q]  = (int)rb[2 * q + 1];
+    for (int b = 0; b < p; b++) {                       
+        for (int64_t c0 = 0; c0 < cnt[b]; c0 += CH) {
+            int len = (int)((cnt[b] - c0 < CH) ? (cnt[b] - c0) : CH);
+            int64_t row0 = start[b] + c0;              
+            for (int64_t q = 0; q < (int64_t)len * k; q++) {
+                sb[2 * q]     = gdist[row0 * k + q];
+                sb[2 * q + 1] = (double)gidx[row0 * k + q];
             }
+            MPI_Reduce(sb, rb, len, lt, op, b, MPI_COMM_WORLD);
+            if (r == b)
+                for (int64_t q = 0; q < (int64_t)len * k; q++) {
+                    dist2[c0 * k + q] = rb[2 * q];
+                    idx[c0 * k + q]   = (int)rb[2 * q + 1];
+                }
+        }
     }
     free(sb); free(rb);
     MPI_Op_free(&op);
-    MPI_Type_free(&listtype);
+    MPI_Type_free(&lt);
 }
 
 
@@ -200,54 +206,64 @@ static void merge_rows(int m, int k, int *idx, double *dist,
 static void ring_part3(int r, int p, int d, int k,
                        const int64_t *cnt, const int64_t *start,
                        const double *Q, double *cur, double *nxt,
-                       int *idx, double *dist2,           
-                       int *cidx, double *cdist,              
-                       int *nidx, double *ndist,              
+                       int *idx, double *dist2,
+                       int *cidx, double *cdist,
+                       int *nidx, double *ndist,
                        double *t_comp, double *t_wait)
 {
     int right = (r + 1) % p, left = (r - 1 + p) % p, S = p / 2;
     int m = (int)cnt[r];
     *t_comp = 0.0; *t_wait = 0.0;
 
+    int64_t mc = 0;                                           
+    for (int b = 0; b < p; b++) if (cnt[b] > mc) mc = cnt[b];
+    int    *fidx  = malloc((size_t)mc * k * sizeof(int));   
+    double *fdist = malloc((size_t)mc * k * sizeof(double));
+
     memcpy(cur, Q, (size_t)m * d * sizeof(double));
     knn_init(m, k, idx,  dist2);
-    knn_init(m, k, cidx, cdist);
+    knn_init(m, k, cidx, cdist);                            
 
-    MPI_Request reqs[2];
+    MPI_Request rq[6];                                        
+    for (int i = 0; i < 6; i++) rq[i] = MPI_REQUEST_NULL;
+
     for (int s = 0; s <= S; s++) {
         int b = (r - s + p) % p, bn = (r - s - 1 + p) % p, more = (s < S);
 
-        if (more) {   
-            MPI_Irecv(nxt, (int)(cnt[bn] * d), MPI_DOUBLE, left,  0, MPI_COMM_WORLD, &reqs[0]);
-            MPI_Isend(cur, (int)(cnt[b]  * d), MPI_DOUBLE, right, 0, MPI_COMM_WORLD, &reqs[1]);
+        if (more) {                                          
+            MPI_Irecv(nxt, (int)(cnt[bn] * d), MPI_DOUBLE, left,  0, MPI_COMM_WORLD, &rq[0]);
+            MPI_Isend(cur, (int)(cnt[b]  * d), MPI_DOUBLE, right, 0, MPI_COMM_WORLD, &rq[1]);
         }
 
+        knn_init((int)cnt[b], k, fidx, fdist);              
         int compute = 1;
         if (s > 0 && p % 2 == 0 && s == p / 2) compute = (r < p / 2);
         if (compute) {
             double t0 = MPI_Wtime();
             knn_update_sym2(Q, m, start[r], cur, (int)cnt[b], start[b], d, k, (s == 0),
-                            idx, dist2, cidx, cdist);
+                            idx, dist2, fidx, fdist);
             *t_comp += MPI_Wtime() - t0;
         }
 
-        if (more) {
-            double t1 = MPI_Wtime();
-            MPI_Waitall(2, reqs, MPI_STATUSES_IGNORE);
-        
-            MPI_Sendrecv(cdist, (int)(cnt[b]  * k), MPI_DOUBLE, right, 1,
-                         ndist, (int)(cnt[bn] * k), MPI_DOUBLE, left,  1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-            MPI_Sendrecv(cidx,  (int)(cnt[b]  * k), MPI_INT,    right, 2,
-                         nidx,  (int)(cnt[bn] * k), MPI_INT,    left,  2, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-            *t_wait += MPI_Wtime() - t1;
+        double t1 = MPI_Wtime();                             
+        MPI_Waitall(6, rq, MPI_STATUSES_IGNORE);
+        *t_wait += MPI_Wtime() - t1;
+
+        merge_rows((int)cnt[b], k, cidx, cdist, fidx, fdist); 
+
+        if (more) {                                          
+            MPI_Isend(cdist, (int)(cnt[b]  * k), MPI_DOUBLE, right, 1, MPI_COMM_WORLD, &rq[2]);
+            MPI_Isend(cidx,  (int)(cnt[b]  * k), MPI_INT,    right, 2, MPI_COMM_WORLD, &rq[3]);
+            MPI_Irecv(ndist, (int)(cnt[bn] * k), MPI_DOUBLE, left,  1, MPI_COMM_WORLD, &rq[4]);
+            MPI_Irecv(nidx,  (int)(cnt[bn] * k), MPI_INT,    left,  2, MPI_COMM_WORLD, &rq[5]);
 
             double *tp = cur;   cur   = nxt;   nxt   = tp;
-            int    *ti = cidx;  cidx  = nidx;  nidx  = ti;
-            double *td = cdist; cdist = ndist; ndist = td;
+            int    *ti = cidx;  cidx  = nidx;  nidx  = ti;    
+            double *td = cdist; cdist = ndist; ndist = td;    
         }
     }
 
-    int bS = (r - S + p) % p, src = (r + S) % p;  
+    int bS = (r - S + p) % p, src = (r + S) % p;             
     if (S > 0) {
         MPI_Sendrecv(cdist, (int)(cnt[bS] * k), MPI_DOUBLE, bS, 3,
                      ndist, (int)(cnt[r]  * k), MPI_DOUBLE, src, 3, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
@@ -255,113 +271,139 @@ static void ring_part3(int r, int p, int d, int k,
                      nidx,  (int)(cnt[r]  * k), MPI_INT,    src, 4, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
         merge_rows(m, k, idx, dist2, nidx, ndist);
     } else {
-        merge_rows(m, k, idx, dist2, cidx, cdist);   
+        merge_rows(m, k, idx, dist2, cidx, cdist);
     }
+    free(fidx); free(fdist);
 }
+
+#ifdef HAVE_MATIO
+#include "knnio.h"
+#endif
 
 int main(int argc, char **argv)
 {
-    MPI_Init(&argc, &argv);
+    int provided;
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
     int r, p;
     MPI_Comm_rank(MPI_COMM_WORLD, &r);
     MPI_Comm_size(MPI_COMM_WORLD, &p);
-    const int n = 1000, d = 8, k = 10;
+    if (argc < 3) {
+        if (r == 0) fprintf(stderr, "usage: %s <test|mnist|sift1m|gist1m|personal> <1|2|3> [aem]\n", argv[0]);
+        MPI_Finalize(); return 2;
+    }
+    const char *data = argv[1];
+    const int part = atoi(argv[2]);
+    const uint64_t aem = (argc > 3) ? strtoull(argv[3], NULL, 10) : 0;
+    const int k = 10;
+    const int is_test = (strcmp(data, "test") == 0);
+    (void)aem;
+    
+    int64_t n = 0, d = 0, first = 0, m = 0;
+    double *Q = NULL;
+    if (is_test) {
+        n = 1000; d = 8;
+        first = part_start(n, p, r); m = part_cnt(n, p, r);
+        Q = malloc((size_t)m * d * sizeof(double));
+        generate_points(Q, m, (int)d, first, 12345);
+    }
+#ifdef HAVE_MATIO
+    else if (strcmp(data, "personal") == 0) {
+        n = 1 << 19; d = 64;
+        first = part_start(n, p, r); m = part_cnt(n, p, r);
+        Q = personal_share(aem, n, d, first, m);
+    } else {
+        char path[512];
+        snprintf(path, sizeof path, "/mnt/apps/share/pds-data/%s.mat", data);
+        if (read_share(path, r, p, &n, &d, &first, &m, &Q)) MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+#else
+    else { if (r == 0) fprintf(stderr, "built without matio: only 'test'\n"); MPI_Abort(MPI_COMM_WORLD, 1); }
+#endif
 
     int64_t *cnt   = malloc(p * sizeof(int64_t));
     int64_t *start = malloc(p * sizeof(int64_t));
     for (int b = 0; b < p; b++) { cnt[b] = part_cnt(n, p, b); start[b] = part_start(n, p, b); }
     int64_t maxcnt = (n + p - 1) / p;
 
-    int    *cidx  = malloc((size_t)maxcnt * k * sizeof(int));
-    int    *nidx  = malloc((size_t)maxcnt * k * sizeof(int));
-    double *cdist = malloc((size_t)maxcnt * k * sizeof(double));
-    double *ndist = malloc((size_t)maxcnt * k * sizeof(double));
-
-    double *Q     = malloc((size_t)cnt[r] * d * sizeof(double));
-    double *cur   = malloc((size_t)maxcnt * d * sizeof(double));
-    double *nxt   = malloc((size_t)maxcnt * d * sizeof(double));
-    int    *idx   = malloc((size_t)cnt[r] * k * sizeof(int));
-    double *dist2 = malloc((size_t)cnt[r] * k * sizeof(double));
-    generate_points(Q, cnt[r], d, start[r], 12345);
-
-    int *rcounts = malloc(p * sizeof(int));
-    int *displs  = malloc(p * sizeof(int));
-    for (int b = 0; b < p; b++) { rcounts[b] = (int)(cnt[b] * k); displs[b] = (int)(start[b] * k); }
-
-    int *all_idx = NULL, *idx0 = NULL;
-    double *all_d = NULL, *d0 = NULL;
-    if (r == 0) {
-        double *X = malloc((size_t)n * d * sizeof(double));
-        idx0 = malloc((size_t)n * k * sizeof(int));
-        d0   = malloc((size_t)n * k * sizeof(double));
-        all_idx = malloc((size_t)n * k * sizeof(int));
-        all_d   = malloc((size_t)n * k * sizeof(double));
-        generate_points(X, n, d, 0, 12345);
-        knn_naive(X, n, d, k, idx0, d0);
-        free(X);
+  
+    double *cur = malloc((size_t)maxcnt * d * sizeof(double));
+    double *nxt = malloc((size_t)maxcnt * d * sizeof(double));
+    int    *idx = malloc((size_t)m * k * sizeof(int));
+    double *dist2 = malloc((size_t)m * k * sizeof(double));
+    int *gidx = NULL, *cidx = NULL, *nidx = NULL;
+    double *gdist = NULL, *cdist = NULL, *ndist = NULL;
+    if (part == 2) {
+        gidx  = malloc((size_t)n * k * sizeof(int));
+        gdist = malloc((size_t)n * k * sizeof(double));
+    } else if (part == 3) {
+        cidx  = malloc((size_t)maxcnt * k * sizeof(int));    nidx  = malloc((size_t)maxcnt * k * sizeof(int));
+        cdist = malloc((size_t)maxcnt * k * sizeof(double)); ndist = malloc((size_t)maxcnt * k * sizeof(double));
     }
 
-    int bad = 0;
-    for (int mode = 0; mode <= 1; mode++) {
-        double t_comp, t_wait;
-        MPI_Barrier(MPI_COMM_WORLD);
-        double t0 = MPI_Wtime();
-        ring(mode, r, p, d, k, cnt, start, Q, cur, nxt, idx, dist2, &t_comp, &t_wait);
-        double t_tot = MPI_Wtime() - t0;
-
-        double mx[3] = {t_comp, t_wait, t_tot}, g[3];
-        MPI_Reduce(mx, g, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
-
-        MPI_Gatherv(idx,   (int)(cnt[r] * k), MPI_INT,
-                    all_idx, rcounts, displs, MPI_INT,    0, MPI_COMM_WORLD);
-        MPI_Gatherv(dist2, (int)(cnt[r] * k), MPI_DOUBLE,
-                    all_d,   rcounts, displs, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-
-        if (r == 0) {
-            printf("mode=%d p=%d  comp=%.4f  wait=%.4f  total=%.4f s\n", mode, p, g[0], g[1], g[2]);
-            char name[64];
-            snprintf(name, sizeof name, "mode=%d, p=%d", mode, p);
-            bad += check(name, n, k, all_idx, all_d, idx0, d0);
-        }
-    }
-int    *gidx  = malloc((size_t)n * k * sizeof(int));
-double *gdist = malloc((size_t)n * k * sizeof(double));
-
-double t_comp, t_wait;
-MPI_Barrier(MPI_COMM_WORLD);
-double t0 = MPI_Wtime();
-ring_sym(r, p, d, k, n, cnt, start, Q, cur, nxt, gidx, gdist, &t_comp, &t_wait);
-double t_ring = MPI_Wtime() - t0;
-reduce_lists(n, k, r, gidx, gdist);
-double t_tot = MPI_Wtime() - t0;
-
-if (r == 0) {
-    printf("sym p=%d  ring=%.4f  total(with merge)=%.4f s\n", p, t_ring, t_tot);
-    bad += check("symmetric", n, k, gidx, gdist, idx0, d0);  
-}
-{
-    double tc, tw;
+    
+    double tc = 0, tw = 0;
     MPI_Barrier(MPI_COMM_WORLD);
     double t0 = MPI_Wtime();
-    ring_part3(r, p, d, k, cnt, start, Q, cur, nxt, idx, dist2, cidx, cdist, nidx, ndist, &tc, &tw);
-    double tt = MPI_Wtime() - t0;
-    double mx[3] = {tc, tw, tt}, g[3];
-    MPI_Reduce(mx, g, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    if (part == 1)      ring(1, r, p, (int)d, k, cnt, start, Q, cur, nxt, idx, dist2, &tc, &tw);
+    else if (part == 2) { ring_sym(r, p, (int)d, k, n, cnt, start, Q, cur, nxt, gidx, gdist, &tc, &tw);
+                          reduce_lists_owner(p, r, k, cnt, start, gidx, gdist, idx, dist2); }
+    else                ring_part3(r, p, (int)d, k, cnt, start, Q, cur, nxt, idx, dist2,
+                                   cidx, cdist, nidx, ndist, &tc, &tw);
+    double mine = MPI_Wtime() - t0, total;
+    MPI_Reduce(&mine, &total, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
 
-    MPI_Gatherv(idx,   (int)(cnt[r] * k), MPI_INT,
-                all_idx, rcounts, displs, MPI_INT,    0, MPI_COMM_WORLD);
-    MPI_Gatherv(dist2, (int)(cnt[r] * k), MPI_DOUBLE,
-                all_d,   rcounts, displs, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    if (r == 0) {
-        printf("part3 p=%d  comp=%.4f  wait=%.4f  total=%.4f s\n", p, g[0], g[1], g[2]);
-        bad += check("part3", n, k, all_idx, all_d, idx0, d0);
+    // 4. συλλογή στο rank 0
+    int *rc = malloc(p * sizeof(int)), *dp = malloc(p * sizeof(int));
+    for (int b = 0; b < p; b++) { rc[b] = (int)(cnt[b] * k); dp[b] = (int)(start[b] * k); }
+    int bad = 0;
+
+    if (is_test) {                                          
+        int *all_idx = NULL, *idx0 = NULL; double *all_d = NULL, *d0 = NULL;
+        if (r == 0) {
+            all_idx = malloc((size_t)n * k * sizeof(int));    all_d = malloc((size_t)n * k * sizeof(double));
+            idx0    = malloc((size_t)n * k * sizeof(int));    d0    = malloc((size_t)n * k * sizeof(double));
+            double *X = malloc((size_t)n * d * sizeof(double));
+            generate_points(X, n, (int)d, 0, 12345);
+            knn_naive(X, (int)n, (int)d, k, idx0, d0);
+            free(X);
+        }
+        MPI_Gatherv(idx,   (int)(m * k), MPI_INT,    all_idx, rc, dp, MPI_INT,    0, MPI_COMM_WORLD);
+        MPI_Gatherv(dist2, (int)(m * k), MPI_DOUBLE, all_d,   rc, dp, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        if (r == 0) {
+            char name[64]; snprintf(name, sizeof name, "part %d, p=%d", part, p);
+            bad = check(name, (int)n, k, all_idx, all_d, idx0, d0);
+            free(all_idx); free(all_d); free(idx0); free(d0);
+        }
     }
-}
-free(gidx); free(gdist);free(cidx); free(nidx); free(cdist); free(ndist);
+#ifdef HAVE_MATIO
+    else {                                               
+        int64_t *li = malloc((size_t)m * k * sizeof(int64_t));
+        double  *ld = malloc((size_t)m * k * sizeof(double));
+        for (int64_t t = 0; t < m * k; t++) { li[t] = idx[t]; ld[t] = sqrt(dist2[t]); }
+        int64_t *I = NULL; double *D = NULL;
+        if (r == 0) { I = malloc((size_t)n * k * sizeof(int64_t)); D = malloc((size_t)n * k * sizeof(double)); }
+        MPI_Gatherv(li, (int)(m * k), MPI_INT64_T, I, rc, dp, MPI_INT64_T, 0, MPI_COMM_WORLD);
+        MPI_Gatherv(ld, (int)(m * k), MPI_DOUBLE,  D, rc, dp, MPI_DOUBLE,  0, MPI_COMM_WORLD);
+        if (r == 0) {
+            char file[512];
+            if (strcmp(data, "personal") == 0) snprintf(file, sizeof file, "knn-personal.mat");
+            else { const char *sc = getenv("SCRATCH"); snprintf(file, sizeof file, "%s/knn-%s-%d.mat", sc ? sc : ".", data, part); }
+            if (write_knn(file, n, k, I, D)) bad = 1;
+            free(I); free(D);
+        }
+        free(li); free(ld);
+    }
+#endif
 
-    if (r == 0) { free(idx0); free(d0); free(all_idx); free(all_d); }
-    free(rcounts); free(displs);
-    free(cnt); free(start); free(Q); free(cur); free(nxt); free(idx); free(dist2);
+    if (r == 0) {
+        const char *job = getenv("SLURM_JOB_ID"), *step = getenv("SLURM_STEP_ID"), *th = getenv("MPIR_CVAR_ASYNC_PROGRESS");
+        printf("%s,%s,%s,%d,%d,%d,%.3f\n", job ? job : "0", step ? step : "0", data, part, p, th ? atoi(th) : 0, total);
+        FILE *f = fopen("times.csv", "a");
+        if (f) { fprintf(f, "%s,%s,%s,%d,%d,%d,%.3f\n", job ? job : "0", step ? step : "0", data, part, p, th ? atoi(th) : 0, total); fclose(f); }
+    }
+
+    free(rc); free(dp); free(cnt); free(start); free(Q); free(cur); free(nxt); free(idx); free(dist2);
+    free(gidx); free(gdist); free(cidx); free(nidx); free(cdist); free(ndist);
     MPI_Finalize();
     return bad != 0;
 }
